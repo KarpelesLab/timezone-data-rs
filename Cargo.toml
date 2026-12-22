@@ -13,6 +13,11 @@ readme = "README.md"
 # files); the zip and the generator (xtask) are build-time-only.
 exclude = ["/.github", "/xtask", "/zoneinfo.zip"]
 
+[features]
+default = ["full"]
+full = []
+lean = []
+
 [dependencies]
 
 [lints.rust]
