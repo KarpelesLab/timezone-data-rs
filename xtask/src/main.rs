@@ -8,11 +8,15 @@
 //! updated; the generated output is committed, so building the library itself
 //! never has to parse anything.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use timezone_data::{parse_posix_tz, PosixTz, RuleKind, TransitionRule};
+
+const LEAN_CUTOFF_TIMESTAMP: i64 = 1767225600; // 2026-01-01T00:00Z
 
 // ----------------------------------------------------------------------------
 // Zip reading (STORE only)
@@ -75,12 +79,14 @@ fn read_zip(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
 // TZif decoding
 // ----------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct DType {
     offset: i32,
     is_dst: bool,
     abbrev: String,
 }
 
+#[derive(Clone)]
 struct DTrans {
     when: i64,
     type_idx: usize,
@@ -88,6 +94,7 @@ struct DTrans {
     is_ut: bool,
 }
 
+#[derive(Clone)]
 struct DZone {
     name: String,
     version: u8,
@@ -274,51 +281,38 @@ fn generate(zones: &[DZone]) -> String {
     );
 
     // Per-zone type and transition arrays.
-    for (i, z) in zones.iter().enumerate() {
-        if !z.types.is_empty() {
-            write!(out, "static TY_{i}: [ZoneType; {}] = [", z.types.len()).unwrap();
-            for t in &z.types {
-                write!(
-                    out,
-                    "ZoneType {{ abbrev: {:?}, offset: {}, is_dst: {} }},",
-                    t.abbrev, t.offset, t.is_dst
-                )
-                .unwrap();
-            }
-            out.push_str("];\n");
-        }
-        if !z.transitions.is_empty() {
-            write!(
-                out,
-                "static TR_{i}: [Transition; {}] = [",
-                z.transitions.len()
+    let mut seen = HashMap::new();
+    let mut refs = Vec::with_capacity(zones.len());
+    for z in zones {
+        let types = z.types.iter().map(|t| {
+            format!(
+                "ZoneType {{ abbrev: {:?}, offset: {}, is_dst: {} }}",
+                t.abbrev, t.offset, t.is_dst
             )
-            .unwrap();
-            for t in &z.transitions {
-                write!(
-                    out,
-                    "Transition {{ when: {}, type_idx: {}, is_std: {}, is_ut: {} }},",
-                    t.when, t.type_idx, t.is_std, t.is_ut
-                )
-                .unwrap();
-            }
-            out.push_str("];\n");
-        }
+        });
+        let types_ref = dedup(&mut out, &mut seen, "TY", "ZoneType", types.collect());
+
+        let transitions = z.transitions.iter().map(|t| {
+            format!(
+                "Transition {{ when: {}, type_idx: {}, is_std: {}, is_ut: {} }}",
+                t.when, t.type_idx, t.is_std, t.is_ut
+            )
+        });
+        let tr_ref = dedup(
+            &mut out,
+            &mut seen,
+            "TR",
+            "Transition",
+            transitions.collect(),
+        );
+
+        refs.push((types_ref, tr_ref));
     }
 
     // The sorted lookup table.
     out.push_str("\npub static ENTRIES: &[(&str, Zone)] = &[\n");
     for (i, z) in zones.iter().enumerate() {
-        let types_ref = if z.types.is_empty() {
-            "&[]".to_string()
-        } else {
-            format!("&TY_{i}")
-        };
-        let tr_ref = if z.transitions.is_empty() {
-            "&[]".to_string()
-        } else {
-            format!("&TR_{i}")
-        };
+        let (types_ref, tr_ref) = &refs[i];
         let extend = parse_posix_tz(&z.extend_raw).ok();
         write!(
             out,
@@ -338,12 +332,75 @@ fn generate(zones: &[DZone]) -> String {
     out
 }
 
+/// Drops history that can't affect lookups at or after `LEAN_CUTOFF_TIMESTAMP`.
+fn filter(mut zone: DZone) -> DZone {
+    // The transition in effect at the cutoff, if any. It must be kept: it
+    // defines local time until the next transition (or the POSIX rule).
+    let anchor = zone
+        .transitions
+        .partition_point(|t| t.when <= LEAN_CUTOFF_TIMESTAMP)
+        .checked_sub(1);
+    // Without an anchor, type 0 applies until the first transition.
+    let initial = anchor.map_or(0, |i| zone.transitions[i].type_idx);
+    zone.transitions.drain(..anchor.unwrap_or(0));
+
+    // Keep only referenced types, with `initial` as type 0,
+    // and renumber the transitions to match.
+    let mut kept = vec![initial];
+    for t in &mut zone.transitions {
+        t.type_idx = kept
+            .iter()
+            .position(|&old| old == t.type_idx)
+            .unwrap_or_else(|| {
+                kept.push(t.type_idx);
+                kept.len() - 1
+            });
+    }
+    let mut old_types: Vec<Option<DType>> = zone.types.into_iter().map(Some).collect();
+    zone.types = kept
+        .iter()
+        .map(|&i| old_types[i].take().expect("each type is kept once"))
+        .collect();
+
+    zone
+}
+
+/// Returns a reference to a static holding `items`, declaring the static
+/// in `out` only the first time these exact contents are seen.
+fn dedup(
+    out: &mut String,
+    seen: &mut HashMap<String, String>,
+    prefix: &str,
+    elem: &str,
+    items: Vec<String>,
+) -> String {
+    if items.is_empty() {
+        return "&[]".to_string();
+    }
+    let body = items.join(",");
+    if let Some(reference) = seen.get(&body) {
+        return reference.clone();
+    }
+    let name = format!("{prefix}_{}", seen.len());
+    writeln!(out, "static {name}: [{elem}; {}] = [{body}];", items.len()).unwrap();
+    let reference = format!("&{name}");
+    seen.insert(body, reference.clone());
+    reference
+}
+
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask has a parent directory")
         .to_path_buf();
     let src = root.join("src");
+
+    let whitelist = fs::read_to_string(root.join("lean.txt")).expect("read lean.txt");
+    let mut wanted: HashSet<&str> = whitelist
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
 
     let zip = fs::read(root.join("zoneinfo.zip")).expect("read zoneinfo.zip");
     let entries = read_zip(&zip);
@@ -359,10 +416,24 @@ fn main() {
     }
     zones.sort_by(|a, b| a.name.cmp(&b.name));
 
+    // Only the lean table respects the whitelist.
+    let lean_zones: Vec<DZone> = zones
+        .iter()
+        .filter(|z| wanted.remove(z.name.as_str()))
+        .cloned()
+        .map(filter)
+        .collect();
+    // assert!(wanted.is_empty(), "whitelisted zones not in zip: {wanted:?}");
+
     fs::write(src.join("generated.rs"), generate(&zones)).unwrap();
+    fs::write(src.join("generated_lean.rs"), generate(&lean_zones)).unwrap();
 
     // The raw per-file directory is no longer embedded.
     let _ = fs::remove_dir_all(src.join("zoneinfo"));
 
     println!("generated {} zones into src/generated.rs", zones.len());
+    println!(
+        "generated {} zones into src/generated_lean.rs",
+        lean_zones.len()
+    );
 }
